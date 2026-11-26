@@ -18,13 +18,17 @@ cc_gateway_install_usage() {
         '--list-keys      Show key indexes and roles, without key values.' \
         '--remove-key N   Remove the key at the listed index; the last key cannot be removed.' \
         '' \
-        'Requires Linux (including WSL with systemd), a working user systemd manager,' \
-        'and the official claude command already installed. No login or model call is made.'
+        'Requires Linux (including WSL with systemd) with a working user systemd manager,' \
+        'or macOS from a logged-in user session (launchd), and the official claude command' \
+        'already installed. No login or model call is made.'
 }
 
 cc_gateway_clean_environment() {
     local name
     while IFS= read -r name; do
+        # Bash 3.2 (macOS) lists exported caller functions as BASH_FUNC_name%%, which no
+        # builtin can address; -p already keeps them from being imported here.
+        [[ $name =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
         case $name in
             HOME|PATH|USER|LOGNAME|SHELL|LANG|LC_ALL|LC_CTYPE|LC_MESSAGES|LC_COLLATE|LC_NUMERIC|LC_TIME|LC_MONETARY|TERM|TMPDIR|XDG_DATA_HOME|XDG_CONFIG_HOME|XDG_CACHE_HOME|XDG_STATE_HOME|XDG_RUNTIME_DIR|DBUS_SESSION_BUS_ADDRESS|SSL_CERT_FILE|SSL_CERT_DIR|HTTP_PROXY|HTTPS_PROXY|ALL_PROXY|NO_PROXY|http_proxy|https_proxy|all_proxy|no_proxy)
                 ;;
@@ -38,7 +42,9 @@ cc_gateway_install_main() (
     set -euo pipefail
     set +a
     umask 077
-    local supplied_key mode=prompt action=apply index='' root key_state tty_fd
+    local supplied_key mode=prompt action=apply index='' root key_state os
+    # A fixed descriptor: macOS ships Bash 3.2, which lacks exec {var}<> allocation.
+    local tty_fd=9
     export -n supplied_key
     supplied_key=${CC_GATEWAY_UPSTREAM_API_KEY-}
     unset CC_GATEWAY_UPSTREAM_API_KEY
@@ -88,17 +94,31 @@ cc_gateway_install_main() (
     fi
     root=$(CDPATH='' builtin cd -- "$(command dirname -- "${BASH_SOURCE[0]}")/.." && builtin pwd -P) || exit 1
     source "$root/scripts/bootstrap-runtime.sh" || exit 1
-    cc_gateway_require_tools uname systemctl realpath || exit 1
-    if [[ $(uname -s) != Linux ]]; then
-        cc_gateway_runtime_error 'Installation requires Linux or WSL with systemd enabled.'
-        exit 1
+    cc_gateway_require_tools uname || exit 1
+    case $(uname -s) in
+        Linux) os=linux ;;
+        Darwin) os=darwin ;;
+        *)
+            cc_gateway_runtime_error 'Installation requires Linux or WSL with systemd enabled, or macOS.'
+            exit 1
+            ;;
+    esac
+    if [[ $os == linux ]]; then
+        cc_gateway_require_tools systemctl realpath || exit 1
+    else
+        cc_gateway_require_tools launchctl realpath || exit 1
     fi
     if ! type -P claude >/dev/null; then
         cc_gateway_runtime_error 'Install the official Claude Code CLI first, then retry. This installer does not install it or sign you in.'
         exit 1
     fi
-    if ! systemctl --user show-environment </dev/null >/dev/null 2>&1; then
-        cc_gateway_runtime_error 'Cannot reach your systemd user manager. On WSL, enable systemd and restart WSL before retrying.'
+    if [[ $os == linux ]]; then
+        if ! systemctl --user show-environment </dev/null >/dev/null 2>&1; then
+            cc_gateway_runtime_error 'Cannot reach your systemd user manager. On WSL, enable systemd and restart WSL before retrying.'
+            exit 1
+        fi
+    elif ! launchctl print "gui/$UID" </dev/null >/dev/null 2>&1; then
+        cc_gateway_runtime_error 'Cannot reach your launchd GUI session. Run the installer from a logged-in macOS user session.'
         exit 1
     fi
 
@@ -142,7 +162,7 @@ cc_gateway_install_main() (
             ;;
         prompt)
             if [[ -z $supplied_key ]]; then
-                if [[ ! -t 0 ]] || ! { exec {tty_fd}<> /dev/tty; } 2>/dev/null; then
+                if [[ ! -t 0 ]] || ! { exec 9<> /dev/tty; } 2>/dev/null; then
                     cc_gateway_runtime_error 'No terminal is available. Use --reuse-key, --api-key-stdin, or CC_GATEWAY_UPSTREAM_API_KEY.'
                     exit 1
                 fi
@@ -157,7 +177,7 @@ cc_gateway_install_main() (
                     exit 1
                 fi
                 printf '\n' >&"$tty_fd"
-                exec {tty_fd}>&-
+                exec 9>&-
             fi
             ;;
     esac
@@ -169,11 +189,19 @@ cc_gateway_install_main() (
     printf '%s' "$supplied_key" |
         "$CC_GATEWAY_BUN" --no-env-file "$root/src/scripts/install.ts" "$action" --root "$root" --node "$CC_GATEWAY_NODE" || exit "$?"
     supplied_key=''
-    printf '%s\n' \
-        'cc-gateway is ready. Run: c' \
-        'Service status: systemctl --user status cc-gateway.service' \
-        'Service logs: journalctl --user -u cc-gateway.service -f' \
-        'Stop service: systemctl --user stop cc-gateway.service'
+    if [[ $os == darwin ]]; then
+        printf '%s\n' \
+            'cc-gateway is ready. Run: c' \
+            'Service status: launchctl print gui/$(id -u)/local.cc-gateway' \
+            'Service logs: tail -f ~/Library/Logs/cc-gateway.log' \
+            'Stop service: launchctl bootout gui/$(id -u)/local.cc-gateway'
+    else
+        printf '%s\n' \
+            'cc-gateway is ready. Run: c' \
+            'Service status: systemctl --user status cc-gateway.service' \
+            'Service logs: journalctl --user -u cc-gateway.service -f' \
+            'Stop service: systemctl --user stop cc-gateway.service'
+    fi
 )
 
 if [[ ${BASH_SOURCE[0]} == "$0" ]]; then

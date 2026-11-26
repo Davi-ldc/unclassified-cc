@@ -4,6 +4,7 @@ import {
   chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync,
   rmSync, statSync, symlinkSync, writeFileSync,
 } from 'node:fs'
+import { spawnSync } from 'node:child_process'
 import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
 import {
@@ -25,6 +26,8 @@ const ALLOWED_ENV = new Set([
   'SSL_CERT_DIR',
   // Variables Bash itself exports to every child.
   '_', 'PWD', 'OLDPWD', 'SHLVL',
+  // macOS adds this to every process environment.
+  '__CF_USER_TEXT_ENCODING',
 ])
 
 function noMutation(f: InstallFixture): void {
@@ -101,12 +104,12 @@ test('a relative HOME is refused', t => {
   assertNoKeyLeak(f, run)
 })
 
-test('a non-Linux host is refused before any install step', t => {
+test('a host that is neither Linux nor macOS is refused before any install step', t => {
   const f = createFixture(t)
-  f.setControl({ uname: { s: 'Darwin' } })
+  f.setControl({ uname: { s: 'FreeBSD' } })
   const run = f.inner(['--api-key-stdin'], { input: KEY })
   assert.equal(run.status, 1)
-  assert.match(run.stderr, /requires Linux or WSL with systemd/)
+  assert.match(run.stderr, /requires Linux or WSL with systemd enabled, or macOS/)
   noMutation(f)
   assertNoKeyLeak(f, run)
 })
@@ -593,7 +596,7 @@ test('exported caller functions do not reach the installer child', t => {
   const f = createFixture(t)
   f.setControl({ bun: { preflight: 'key-present' } })
   const run = f.caller([
-    'uname() { echo Darwin; }',
+    'uname() { echo FreeBSD; }',
     'export -f uname',
     `source "${f.repo}/install.sh" --reuse-key`,
     'echo "status=$?"',
@@ -636,12 +639,15 @@ test('executing ./install.sh --help prints only the usage', t => {
   assert.deepEqual(f.calls(), [])
 })
 
+// On macOS /bin/sh is Bash in POSIX mode, so it cannot exercise this path.
 const SH = existsSync('/bin/sh') ? realpathSync('/bin/sh') : undefined
-test('a non-Bash shell is told to use Bash', { skip: SH === undefined || /(^|\/)bash$/.test(SH) }, t => {
+const SH_IS_BASH_OR_ZSH = SH !== undefined
+  && spawnSync(SH, ['-c', 'printf %s "${BASH_VERSION-}${ZSH_VERSION-}"'], { encoding: 'utf8' }).stdout !== ''
+test('a shell that is neither Bash nor zsh is told to use one', { skip: SH === undefined || SH_IS_BASH_OR_ZSH }, t => {
   const f = createFixture(t)
   const run = f.plain('/bin/sh', [join(f.repo, 'install.sh')])
   assert.equal(run.status, 2)
-  assert.match(run.stderr, /Use Bash: source \.\/install\.sh/)
+  assert.match(run.stderr, /Use Bash or zsh: source \.\/install\.sh/)
   assert.deepEqual(f.calls(), [])
 })
 

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import childProcess, { spawnSync, type ExecFileOptions } from 'node:child_process'
 import {
   chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync,
-  readdirSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync,
+  readdirSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync,
 } from 'node:fs'
 import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
@@ -11,7 +11,7 @@ import { test, type TestContext } from 'node:test'
 import { parse, stringify } from 'yaml'
 import {
   addInstallKey, applyInstall, InstallError, listInstallKeys, parseInstallArgs, parseServerEnv,
-  parseServerKeys, preflightInstall, removeInstallKey, renderServerEnv, renderServerKeys,
+  parseServerKeys, preflightInstall, removeInstallKey, renderLaunchAgent, renderServerEnv, renderServerKeys,
   renderServiceUnit, type InstallOptions,
 } from '../src/scripts/install.js'
 import { createSetup, renderLauncher } from '../src/scripts/setup.js'
@@ -20,8 +20,10 @@ const KEY = 'dummy-install-key'
 const ROTATED = 'dummy-rotation-key'
 const SECOND = 'dummy-second-key'
 const THIRD = 'dummy-third-key'
+// macOS's temporary directory sits behind the /var symlink, which the installer refuses.
+const TMP = realpathSync(tmpdir())
 function fixture(t: TestContext, specialPaths = false) {
-  const directory = mkdtempSync(join(tmpdir(), 'cc-gateway-install-'))
+  const directory = mkdtempSync(join(TMP, 'cc-gateway-install-'))
   t.after(() => rmSync(directory, { recursive: true, force: true }))
   const root = join(directory, specialPaths ? 'checkout with \'"$%\\ chars' : 'checkout')
   const home = join(directory, 'home')
@@ -43,7 +45,7 @@ function fixture(t: TestContext, specialPaths = false) {
   const calls: string[][] = []
   const readiness: Array<{ origin: string; token: string }> = []
   const options: InstallOptions = {
-    root, node, env: { HOME: home, XDG_CONFIG_HOME: base, PATH: '' },
+    root, node, env: { HOME: home, XDG_CONFIG_HOME: base, PATH: '' }, platform: 'linux',
     readinessAttempts: 1, readinessDelayMs: 0,
     adapters: {
       systemctl: async args => {
@@ -873,4 +875,147 @@ test('relocation refuses a PATH alias that would keep pointing at the old launch
   assert.equal(await preflightInstall(other.options), 'key-present')
   assert.deepEqual(await listInstallKeys(other.options), [{ index: 1, role: 'primary' }])
   for (const lock of installationLocks(f, other.root)) assert.ok(!existsSync(lock))
+})
+
+// ------------------------------------------------------------------ macOS (launchd)
+
+// Runs the real launchctl translation against a simulated launchd user domain.
+function darwinFixture(t: TestContext) {
+  const f = fixture(t)
+  writeFileSync(join(f.root, 'dist/service.js'), '// fixture only\n', { mode: 0o600 })
+  const plist = join(f.home, 'Library/LaunchAgents/local.cc-gateway.plist')
+  const log = join(f.home, 'Library/Logs/cc-gateway.log')
+  const domain = `gui/${process.getuid!()}`
+  const service = `${domain}/local.cc-gateway`
+  // exitDelay: how many status queries an old job stays in SIGTERMed after bootout returns.
+  const launchd = { session: true, loaded: false, running: false, disabled: undefined as boolean | undefined, exitDelay: 0, exiting: 0 }
+  const calls: string[][] = []
+  const respond = (args: string[]): { ok: boolean; stdout?: string } => {
+    const [verb, target, extra] = args
+    if (verb === 'print' && target === domain) return { ok: launchd.session, stdout: `${domain} = {\n}\n` }
+    if (verb === 'print' && target === service) {
+      if (launchd.exiting > 0 && --launchd.exiting === 0) launchd.loaded = launchd.running = false
+      if (!launchd.loaded) return { ok: false }
+      const state = launchd.exiting > 0 ? 'SIGTERMed' : launchd.running ? 'running' : 'not running'
+      return { ok: true, stdout: `${service} = {\n\tactive count = 1\n\tpath = ${plist}\n\ttype = LaunchAgent\n\tstate = ${state}\n\tlast exit code = (never exited)\n}\n` }
+    }
+    if (verb === 'print-disabled' && target === domain) {
+      return { ok: true, stdout: `disabled services = {\n${launchd.disabled === undefined ? '' : `\t\t"local.cc-gateway" => ${launchd.disabled ? 'disabled' : 'enabled'}\n`}\t}\n` }
+    }
+    if (verb === 'bootstrap' && target === domain && extra === plist) {
+      if (launchd.loaded || launchd.disabled || !existsSync(plist)) return { ok: false }
+      launchd.loaded = true
+      launchd.running = true
+      return { ok: true }
+    }
+    if (verb === 'bootout' && target === service) {
+      if (!launchd.loaded || launchd.exiting > 0) return { ok: false }
+      // Like launchd, return after SIGTERM; the job may still be exiting.
+      if (launchd.exitDelay > 0) launchd.exiting = launchd.exitDelay
+      else launchd.loaded = launchd.running = false
+      return { ok: true }
+    }
+    if (verb === 'enable' && target === service) { launchd.disabled = false; return { ok: true } }
+    if (verb === 'disable' && target === service) { launchd.disabled = true; return { ok: true } }
+    return { ok: false }
+  }
+  const mocked = t.mock.method(childProcess, 'execFile', (
+    file: string, args: string[], _options: ExecFileOptions, callback: (error: Error | null, stdout: string) => void,
+  ) => {
+    assert.equal(file, '/bin/launchctl')
+    calls.push([...args])
+    const result = respond(args)
+    queueMicrotask(() => callback(result.ok ? null : new Error('mock launchctl failure'), result.stdout ?? ''))
+  })
+  t.after(() => { mocked.mock.restore(); syncBuiltinESMExports() })
+  syncBuiltinESMExports()
+  const { systemctl: _systemd, ...adapters } = f.options.adapters!
+  const options: InstallOptions = { ...f.options, platform: 'darwin', adapters }
+  return { ...f, plist, log, launchd, launchctlCalls: calls, options }
+}
+
+test('macOS installs a launchd agent that starts the gateway through the credential loader', async t => {
+  const f = darwinFixture(t)
+  assert.equal(await preflightInstall(f.options), 'key-required')
+  await applyInstall(f.options, `${KEY}\n`)
+  const agent = readFileSync(f.plist, 'utf8')
+  assert.equal(agent, renderLaunchAgent(f.root, f.node, f.envFile, f.log))
+  assert.ok(agent.includes(`<string>${join(f.root, 'dist/service.js')}</string>`))
+  assert.ok(!agent.includes(KEY), 'the upstream key stays in the credential file')
+  assert.equal(mode(f.plist), 0o644)
+  assert.equal(parseServerEnv(readFileSync(f.envFile, 'utf8')), KEY)
+  assert.equal(readlinkSync(f.command), f.launcher)
+  assert.ok(!existsSync(join(f.base, 'systemd')), 'no systemd files on macOS')
+  assert.deepEqual(f.launchd, { session: true, loaded: true, running: true, disabled: false, exitDelay: 0, exiting: 0 })
+  assert.ok(!JSON.stringify(f.launchctlCalls).includes(KEY))
+
+  // A rerun recognizes its own agent and reloads it.
+  assert.equal(await preflightInstall(f.options), 'key-present')
+  await applyInstall(f.options, ROTATED)
+  assert.equal(readFileSync(f.plist, 'utf8'), agent)
+  assert.equal(parseServerEnv(readFileSync(f.envFile, 'utf8')), ROTATED)
+  assert.equal(f.launchd.running, true)
+  await addInstallKey(f.options, SECOND)
+  assert.deepEqual(await listInstallKeys(f.options), [{ index: 1, role: 'primary' }, { index: 2, role: 'fallback' }])
+})
+
+test('macOS agent paths are XML-escaped and still recognized on rerun', async t => {
+  const f = darwinFixture(t)
+  const root = join(f.directory, 'checkout <&> \'"')
+  mkdirSync(join(root, 'dist'), { recursive: true, mode: 0o700 })
+  for (const file of ['index.js', 'service.js']) writeFileSync(join(root, 'dist', file), '// fixture only\n', { mode: 0o600 })
+  const options = { ...f.options, root }
+  await applyInstall(options, KEY)
+  const agent = readFileSync(f.plist, 'utf8')
+  assert.ok(agent.includes('checkout &lt;&amp;&gt; &apos;&quot;'))
+  assert.equal(await preflightInstall(options), 'key-present')
+  await applyInstall(options, '')
+})
+
+test('macOS refuses a foreign launchd agent and an unbuilt service entry', async t => {
+  const f = darwinFixture(t)
+  rmSync(join(f.root, 'dist/service.js'))
+  await assert.rejects(applyInstall(f.options, KEY), /Build the gateway/)
+  assert.ok(!existsSync(f.plist))
+  writeFileSync(join(f.root, 'dist/service.js'), '// fixture only\n', { mode: 0o600 })
+
+  mkdirSync(dirname(f.plist), { recursive: true, mode: 0o700 })
+  const foreign = renderLaunchAgent(f.root, f.node, f.envFile, f.log).replace('<true/>', '<false/>')
+  writeFileSync(f.plist, foreign, { mode: 0o644 })
+  await assert.rejects(applyInstall(f.options, KEY), /unrecognized gateway service/)
+  assert.equal(readFileSync(f.plist, 'utf8'), foreign)
+})
+
+test('macOS without a launchd GUI session is refused before any change', async t => {
+  const f = darwinFixture(t)
+  f.launchd.session = false
+  await assert.rejects(applyInstall(f.options, KEY), /launchd user session is unavailable/)
+  assert.ok(!existsSync(f.plist))
+  assert.ok(!existsSync(f.envFile))
+})
+
+test('a failed macOS install rolls back the agent, and a later install still succeeds', async t => {
+  const f = darwinFixture(t)
+  f.state.healthy = false
+  await assert.rejects(applyInstall(f.options, KEY), /readiness checks/)
+  assert.ok(!existsSync(f.plist))
+  assert.ok(!existsSync(f.envFile))
+  assert.equal(f.launchd.loaded, false)
+  f.state.healthy = true
+  await applyInstall(f.options, KEY)
+  assert.deepEqual(f.launchd, { session: true, loaded: true, running: true, disabled: false, exitDelay: 0, exiting: 0 })
+})
+
+test('a macOS key change waits for the old agent to exit before loading it again', async t => {
+  const f = darwinFixture(t)
+  await applyInstall(f.options, KEY)
+  // The running gateway takes a few status checks to exit after bootout returns.
+  f.launchd.exitDelay = 3
+  await addInstallKey(f.options, SECOND)
+  assert.deepEqual(await listInstallKeys(f.options), [{ index: 1, role: 'primary' }, { index: 2, role: 'fallback' }])
+  assert.equal(f.launchd.loaded, true)
+  assert.equal(f.launchd.running, true)
+  assert.equal(f.launchd.exiting, 0)
+  await removeInstallKey(f.options, 2)
+  assert.deepEqual(await listInstallKeys(f.options), [{ index: 1, role: 'primary' }])
 })

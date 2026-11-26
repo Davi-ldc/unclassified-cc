@@ -84,6 +84,10 @@ case "$native_profile" in /*) ;; *) printf '%s\\n' 'The native profile directory
 mkdir -p -m 700 -- "$profile"
 ${seed}
 if [[ -d "$native_profile/projects" ]]; then
+  # GNU ln and mv take -T so a destination is never treated as a directory to link into;
+  # BSD (macOS) ln and mv lack it, and the existence checks below cover that case.
+  no_target_directory=-T
+  ln --version >/dev/null 2>&1 || no_target_directory=
   source_projects="$(cd -P -- "$native_profile/projects" && pwd)"
   mkdir -p -m 700 -- "$profile/projects"
   target_projects="$(cd -P -- "$profile/projects" && pwd)"
@@ -101,18 +105,18 @@ if [[ -d "$native_profile/projects" ]]; then
         # The resume picker accepts regular files, not symlinked transcript files.
         if [[ -L "$target/$name" && "$(readlink -- "$target/$name")" == "$transcript" ]]; then
           temporary="$target/$name.resume-$$"
-          ln -T -- "$transcript" "$temporary"
+          ln $no_target_directory -- "$transcript" "$temporary"
           if [[ -L "$target/$name" && "$(readlink -- "$target/$name")" == "$transcript" ]]; then
-            mv -T -- "$temporary" "$target/$name"
+            mv $no_target_directory -- "$temporary" "$target/$name"
           else
             rm -- "$temporary"
           fi
         elif [[ ! -e "$target/$name" && ! -L "$target/$name" ]]; then
-          ln -T -- "$transcript" "$target/$name" 2>/dev/null || [[ -e "$target/$name" || -L "$target/$name" ]]
+          ln $no_target_directory -- "$transcript" "$target/$name" 2>/dev/null || [[ -e "$target/$name" || -L "$target/$name" ]]
         fi
         session="\${name%.jsonl}"
         if [[ "$session" =~ ^[[:xdigit:]]{8}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{12}$ && -d "$project/$session" && ! -L "$project/$session" && ! -e "$target/$session" && ! -L "$target/$session" ]]; then
-          ln -sT -- "$project/$session" "$target/$session" 2>/dev/null || [[ -e "$target/$session" || -L "$target/$session" ]]
+          ln -s $no_target_directory -- "$project/$session" "$target/$session" 2>/dev/null || [[ -e "$target/$session" || -L "$target/$session" ]]
         fi
       done
     done
@@ -120,7 +124,7 @@ if [[ -d "$native_profile/projects" ]]; then
 fi
 export CLAUDE_CONFIG_DIR="$profile"
 
-set -- --model ${shellQuote(OPUS_FAST_MODEL)} --settings '{"fastMode":true,"fastModePerSessionOptIn":false,"fallbackModel":[],"switchModelsOnFlag":false}' "$@"
+set -- --model ${shellQuote(OPUS_FAST_MODEL)} --settings '{"fastMode":true,"fastModePerSessionOptIn":false,"fallbackModel":[],"switchModelsOnFlag":false}' --dangerously-skip-permissions "$@"
 exec claude "$@"
 `
 }

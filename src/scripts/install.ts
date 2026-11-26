@@ -14,6 +14,11 @@ import { parseConfig, type Config } from '../config.js'
 import { createSetupFiles, renderLauncher } from './setup.js'
 
 const UNIT = 'cc-gateway.service'
+// macOS runs the gateway as a launchd agent in the user's GUI domain.
+export const LAUNCHD_LABEL = 'local.cc-gateway'
+// Outlasts the agent's 10-second ExitTimeOut, after which launchd sends SIGKILL.
+const LAUNCHD_STOP_WAIT = 15_000
+const LAUNCHD_STOP_POLL = 200
 const MARKER = '# Managed by cc-gateway installer.'
 const DUMMY_KEY = 'installer-schema-validation-only'
 const MAX_FILE = 1024 * 1024
@@ -29,6 +34,8 @@ function safeError(error: unknown): InstallError {
 
 export type CommandResult = { code: number; stdout: string }
 export type InstallAdapters = {
+  // The service manager, addressed with the systemctl verbs used here. On macOS the default
+  // adapter maps them onto launchctl with the same observable states.
   systemctl: (args: readonly string[]) => Promise<CommandResult>
   portAvailable: (host: string, port: number) => Promise<boolean>
   ready: (origin: string, token: string) => Promise<boolean>
@@ -40,11 +47,14 @@ export type InstallOptions = {
   adapters?: Partial<InstallAdapters>
   readinessAttempts?: number
   readinessDelayMs?: number
+  platform?: NodeJS.Platform
 }
+type ServicePlatform = 'linux' | 'darwin'
 
 type Paths = {
+  platform: ServicePlatform
   root: string; node: string; home: string; base: string; secretDir: string; env: string
-  unit: string; config: string; clients: string; command: string; enabledLink: string
+  unit: string; config: string; clients: string; command: string; enabledLink?: string; log: string
 }
 type Snapshot = { path: string; stat: Stats; data?: Buffer; target?: string }
 type ServiceState = { active: boolean; enabled: boolean }
@@ -64,10 +74,20 @@ function pathsFor(options: InstallOptions): Paths {
   const base = absolutePath(env.XDG_CONFIG_HOME || join(home, '.config'))
   const root = absolutePath(options.root)
   const node = absolutePath(options.node)
-  return {
+  const common = {
     root, node, home, base, secretDir: join(base, 'cc-gateway'), env: join(base, 'cc-gateway/server.env'),
-    unit: join(base, 'systemd/user', UNIT), config: join(root, 'config.yaml'), clients: join(root, 'clients'),
-    command: join(home, '.local/bin/c'), enabledLink: join(base, 'systemd/user/default.target.wants', UNIT),
+    config: join(root, 'config.yaml'), clients: join(root, 'clients'), command: join(home, '.local/bin/c'),
+  }
+  if ((options.platform ?? process.platform) === 'darwin') {
+    // launchd keeps enablement in its own database, so there is no enablement link.
+    return {
+      ...common, platform: 'darwin', unit: join(home, 'Library/LaunchAgents', `${LAUNCHD_LABEL}.plist`),
+      log: join(home, 'Library/Logs/cc-gateway.log'),
+    }
+  }
+  return {
+    ...common, platform: 'linux', unit: join(base, 'systemd/user', UNIT),
+    enabledLink: join(base, 'systemd/user/default.target.wants', UNIT), log: '',
   }
 }
 function maybeStat(path: string): Stats | undefined {
@@ -209,6 +229,13 @@ function systemdUnquote(quoted: string): string {
   return quoted.slice(1, -1).replace(/\\\\|\\"|%%|\$\$/g, match => escapes[match])
 }
 function ownedUnit(source: string, paths: Paths): boolean {
+  if (paths.platform === 'darwin') {
+    const match = /<key>ProgramArguments<\/key>\n\t<array>\n\t\t<string>([^<]*)<\/string>\n/.exec(source)
+    if (!match) return false
+    const node = xmlUnescape(match[1])
+    try { absolutePath(node) } catch { return false }
+    return source === renderLaunchAgent(paths.root, node, paths.env, paths.log)
+  }
   const match = /^ExecStart=("(?:[^"\\\n]|\\.)*") /m.exec(source)
   if (!match) return false
   const node = systemdUnquote(match[1])
@@ -216,13 +243,20 @@ function ownedUnit(source: string, paths: Paths): boolean {
   return source === renderServiceUnit(paths.root, node, paths.env)
 }
 function installedPaths(source: string, requested: Paths): Paths | undefined {
-  const match = /^WorkingDirectory=(.+)$/m.exec(source)
+  const match = requested.platform === 'darwin'
+    ? /<key>WorkingDirectory<\/key>\n\t<string>([^<]*)<\/string>\n/.exec(source)
+    : /^WorkingDirectory=(.+)$/m.exec(source)
   if (!match) return
   let root: string
-  try { root = absolutePath(match[1].replaceAll('%%', '%')) } catch { return }
+  try { root = absolutePath(requested.platform === 'darwin' ? xmlUnescape(match[1]) : match[1].replaceAll('%%', '%')) } catch { return }
   const paths = { ...requested, root, config: join(root, 'config.yaml'), clients: join(root, 'clients') }
   // Extracting a path does not establish ownership; the entire unit must match.
-  if (ownedUnit(source, paths) || legacyUnit(source, paths)) return paths
+  if (ownedUnit(source, paths) || (paths.platform === 'linux' && legacyUnit(source, paths))) return paths
+}
+function renderService(paths: Paths): string {
+  return paths.platform === 'darwin'
+    ? renderLaunchAgent(paths.root, paths.node, paths.env, paths.log)
+    : renderServiceUnit(paths.root, paths.node, paths.env)
 }
 // The generated header and token line identify a launcher; later launcher revisions are upgraded in place.
 function recognizedLauncher(source: string, token: string): boolean {
@@ -239,6 +273,93 @@ function defaultSystemctl(env: NodeJS.ProcessEnv): InstallAdapters['systemctl'] 
       env: childEnv, timeout: SYSTEMCTL_TIMEOUT, killSignal: 'SIGKILL', maxBuffer: 65536,
     }, (error, stdout) => resolveResult({ code: error ? 1 : 0, stdout: String(stdout) }))
   })
+}
+// Maps the systemctl verbs used by this installer onto launchctl in the user's GUI domain.
+// "Enabled" means the agent's plist is installed and launchd has no disabled override, so
+// it loads at login; "active" means the job is loaded and running.
+function defaultLaunchctl(env: NodeJS.ProcessEnv, plist: string): InstallAdapters['systemctl'] {
+  const childEnv: NodeJS.ProcessEnv = { ...env, LC_ALL: 'C' }
+  delete childEnv.CC_GATEWAY_UPSTREAM_API_KEY
+  delete childEnv.CC_GATEWAY_FALLBACK_API_KEYS
+  delete childEnv.ANTHROPIC_API_KEY
+  const domain = `gui/${process.getuid!()}`
+  const service = `${domain}/${LAUNCHD_LABEL}`
+  const launchctl = (args: string[]) => new Promise<CommandResult>(resolveResult => {
+    execFile('/bin/launchctl', args, {
+      env: childEnv, timeout: SYSTEMCTL_TIMEOUT, killSignal: 'SIGKILL', maxBuffer: 8 * 1024 * 1024,
+    }, (error, stdout) => resolveResult({ code: error ? 1 : 0, stdout: String(stdout) }))
+  })
+  const ok = (stdout = ''): CommandResult => ({ code: 0, stdout })
+  const failed: CommandResult = { code: 1, stdout: '' }
+  const loaded = async () => {
+    const result = await launchctl(['print', service])
+    return result.code === 0 ? result.stdout : undefined
+  }
+  const installed = () => maybeStat(plist) !== undefined
+  const disabled = async () => {
+    const result = await launchctl(['print-disabled', domain])
+    if (result.code !== 0) return undefined
+    const match = new RegExp(`^\\s*"${LAUNCHD_LABEL.replace(/\./g, '\\.')}" => (\\w+)$`, 'm').exec(result.stdout)
+    // Older releases print true for disabled services; newer ones print disabled.
+    return match ? ['disabled', 'true'].includes(match[1]) : false
+  }
+  // bootout returns once launchd has sent SIGTERM, not when the job has exited. A gateway
+  // with open client connections can take until ExitTimeOut (10 s) to stop, and the label
+  // cannot be bootstrapped again before then. Like systemctl stop, wait until it is gone.
+  const bootout = async () => {
+    if ((await loaded()) === undefined) return true
+    await launchctl(['bootout', service])
+    for (const deadline = Date.now() + LAUNCHD_STOP_WAIT; Date.now() < deadline;) {
+      if ((await loaded()) === undefined) return true
+      await new Promise(resolveDelay => setTimeout(resolveDelay, LAUNCHD_STOP_POLL))
+    }
+    return (await loaded()) === undefined
+  }
+  const bootstrap = async () => (await launchctl(['bootstrap', domain, plist])).code === 0
+  return async args => {
+    const [verb, ...rest] = args
+    if (verb === 'show' && rest[0] === '--property=Version') return (await launchctl(['print', domain])).code === 0 ? ok() : failed
+    if (verb === 'show') {
+      const state = await loaded()
+      const isDisabled = await disabled()
+      if (isDisabled === undefined) return failed
+      const path = state === undefined ? (installed() ? plist : '') : /^\tpath = (.+)$/m.exec(state)?.[1] ?? ''
+      const running = state !== undefined && /^\tstate = running$/m.test(state)
+      const lastExit = state === undefined ? undefined : /^\tlast exit code = (.+)$/m.exec(state)?.[1]
+      const active = running ? 'active' : lastExit && /^-?\d+$/.test(lastExit) && lastExit !== '0' ? 'failed' : 'inactive'
+      return ok([
+        `LoadState=${state !== undefined || installed() ? 'loaded' : 'not-found'}`,
+        `FragmentPath=${path}`,
+        'DropInPaths=',
+        `ActiveState=${active}`,
+        `UnitFileState=${installed() ? (isDisabled ? 'disabled' : 'enabled') : ''}`,
+      ].join('\n'))
+    }
+    switch (verb) {
+      case 'daemon-reload': {
+        // launchd reads a plist only when the job is bootstrapped, so reload by reloading the job.
+        if (!await bootout()) return failed
+        if (installed() && (await disabled()) === false && !await bootstrap()) return failed
+        return ok()
+      }
+      case 'enable':
+        if ((await launchctl(['enable', service])).code !== 0) return failed
+        if (installed() && (await loaded()) === undefined && !await bootstrap()) return failed
+        return ok()
+      case 'disable':
+        if ((await launchctl(['disable', service])).code !== 0) return failed
+        return await bootout() ? ok() : failed
+      case 'stop':
+        return await bootout() ? ok() : failed
+      case 'restart':
+        // A stop that waits for exit, then a fresh load (RunAtLoad starts it), so the old
+        // process never still holds the port when the new one starts.
+        if (!installed() || !await bootout()) return failed
+        return await bootstrap() ? ok() : failed
+      default:
+        return failed
+    }
+  }
 }
 function portAvailable(host: string, port: number): Promise<boolean> {
   return new Promise((resolveResult, reject) => {
@@ -287,11 +408,14 @@ async function ready(origin: string, token: string): Promise<boolean> {
   return verification?.profile === 'neutral-v2'
 }
 function adaptersFor(options: InstallOptions): InstallAdapters {
-  return { systemctl: defaultSystemctl(options.env ?? process.env), portAvailable, ready, ...options.adapters }
+  const env = options.env ?? process.env
+  const paths = pathsFor(options)
+  const systemctl = paths.platform === 'darwin' ? defaultLaunchctl(env, paths.unit) : defaultSystemctl(env)
+  return { systemctl, portAvailable, ready, ...options.adapters }
 }
 async function inspectService(paths: Paths, unit: Snapshot | undefined, adapters: InstallAdapters): Promise<ServiceState> {
   if ((await adapters.systemctl(['show', '--property=Version', '--value'])).code !== 0) {
-    fail('The systemd user manager is unavailable.')
+    fail(paths.platform === 'darwin' ? 'The launchd user session is unavailable.' : 'The systemd user manager is unavailable.')
   }
   const result = await adapters.systemctl(['show', UNIT, '--property=LoadState,FragmentPath,DropInPaths,ActiveState,UnitFileState'])
   const values: Record<string, string> = {}
@@ -334,7 +458,8 @@ async function inspect(options: InstallOptions, adapters: InstallAdapters, lockR
   const unit = snapshot(requested.unit)
   const paths = unit ? installedPaths(unit.data!.toString('utf8'), requested) : requested
   if (!paths) fail('Refusing to overwrite an unrecognized gateway service.')
-  for (const path of [paths.root, paths.home, paths.base, paths.secretDir, dirname(paths.unit), dirname(paths.command), paths.clients, dirname(paths.enabledLink)]) checkDirectories(path, true)
+  const serviceDirectories = paths.enabledLink ? [dirname(paths.enabledLink)] : [dirname(paths.log)]
+  for (const path of [paths.root, paths.home, paths.base, paths.secretDir, dirname(paths.unit), dirname(paths.command), paths.clients, ...serviceDirectories]) checkDirectories(path, true)
   if (!maybeStat(paths.root)?.isDirectory() || !maybeStat(paths.home)?.isDirectory()) fail('The checkout and HOME directories must exist.')
   const realNode = realpathSync(paths.node)
   checkDirectories(dirname(realNode))
@@ -374,8 +499,10 @@ async function inspect(options: InstallOptions, adapters: InstallAdapters, lockR
     if (!token) fail('An existing client launcher has no matching configuration.')
     if (!recognizedLauncher(existingLauncher.data!.toString('utf8'), token)) fail('Refusing to overwrite an unrecognized client launcher.')
   }
-  const enabledLink = snapshot(paths.enabledLink, true)
-  if (enabledLink && (!enabledLink.target || resolve(dirname(paths.enabledLink), enabledLink.target) !== paths.unit)) fail('Refusing a foreign service enablement link.')
+  if (paths.enabledLink) {
+    const enabledLink = snapshot(paths.enabledLink, true)
+    if (enabledLink && (!enabledLink.target || resolve(dirname(paths.enabledLink), enabledLink.target) !== paths.unit)) fail('Refusing a foreign service enablement link.')
+  }
   checkCommandSearch(paths, options.env ?? process.env, launcher)
   const service = await inspectService(paths, unit, adapters)
   if (!await adapters.portAvailable(host, port)) {
@@ -393,6 +520,12 @@ type Change = { path: string; before?: Snapshot; after: Snapshot }
 function atomicWrite(path: string, before: Snapshot | undefined, data: Buffer | string, mode: number, target?: string): Snapshot {
   checkDirectories(dirname(path), true)
   assertUnchanged(path, before)
+  // link() follows a symlink source on macOS, which would hard-link the target instead.
+  // symlink() fails when the path exists, so creating a new link in place stays exclusive.
+  if (target !== undefined && !before) {
+    symlinkSync(target, path)
+    return snapshot(path, true)!
+  }
   const temporary = join(dirname(path), `.cc-gateway-${randomBytes(12).toString('hex')}.tmp`)
   if (target !== undefined) symlinkSync(target, temporary)
   else {
@@ -419,7 +552,8 @@ async function serviceCommand(adapters: InstallAdapters, args: string[]): Promis
   if ((await adapters.systemctl(args)).code !== 0) fail('The gateway service operation failed.')
 }
 async function waitReady(plan: Plan, token: string, options: InstallOptions, adapters: InstallAdapters): Promise<void> {
-  const attempts = options.readinessAttempts ?? 12
+  // A first launch on macOS can include a code-signature check of the runtime.
+  const attempts = options.readinessAttempts ?? (plan.paths.platform === 'darwin' ? 40 : 12)
   const delay = options.readinessDelayMs ?? 250
   if (!Number.isInteger(attempts) || attempts < 1 || attempts > 60 || !Number.isInteger(delay) || delay < 0 || delay > 1000) fail('Invalid readiness limits.')
   for (let attempt = 0; attempt < attempts; attempt++) {
@@ -533,7 +667,7 @@ async function applyChange(options: InstallOptions, stdinKey: string, action: Ke
       plan.snapshots.set(launcher, destinationLauncher)
     }
     const entrypoint = snapshot(join(paths.root, 'dist/index.js'))
-    if (!entrypoint) fail('Build the gateway before applying the installation.')
+    if (!entrypoint || (paths.platform === 'darwin' && !snapshot(join(paths.root, 'dist/service.js')))) fail('Build the gateway before applying the installation.')
     const changes: Change[] = []
     const created: Snapshot[] = []
     let serviceTouched = false
@@ -546,14 +680,16 @@ async function applyChange(options: InstallOptions, stdinKey: string, action: Ke
     }
     try {
       for (const [path, before] of plan.snapshots) assertUnchanged(path, before)
-      const directories = action.kind === 'apply' ? [paths.secretDir, dirname(paths.unit), dirname(paths.command), paths.clients] : [paths.secretDir]
+      const directories = action.kind === 'apply'
+        ? [paths.secretDir, dirname(paths.unit), dirname(paths.command), paths.clients, ...(paths.platform === 'darwin' ? [dirname(paths.log)] : [])]
+        : [paths.secretDir]
       for (const directory of directories) ensureDirectory(directory, created)
       write(paths.env, renderServerKeys(keys), 0o600)
       if (action.kind === 'apply') {
         if (!plan.snapshots.get(paths.config)) write(paths.config, configData, 0o600)
         write(launcher, renderLauncher(token, plan.origin), 0o700)
         write(paths.command, '', 0o777, launcher)
-        write(paths.unit, renderServiceUnit(paths.root, paths.node, paths.env), 0o644)
+        write(paths.unit, renderService(paths), 0o644)
       }
       serviceTouched = true
       await serviceCommand(adapters, ['daemon-reload'])
@@ -628,4 +764,57 @@ if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.m
 
 export function renderServiceUnit(root: string, node: string, envFile: string): string {
   return `${MARKER}\n[Unit]\nDescription=Local Claude Code privacy gateway\nAfter=network.target\n\n[Service]\nType=simple\nWorkingDirectory=${systemdPath(root)}\nEnvironmentFile=${systemdPath(envFile)}\nEnvironment=NODE_TLS_REJECT_UNAUTHORIZED=1\nExecStart=${systemdQuote(node, true)} ${systemdQuote(join(root, 'dist/index.js'), true)} ${systemdQuote(join(root, 'config.yaml'), true)}\nRestart=on-failure\nRestartSec=3\nTimeoutStopSec=10\nUMask=0077\nNoNewPrivileges=true\n\n[Install]\nWantedBy=default.target\n`
+}
+function xmlEscape(value: string): string {
+  return value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&apos;')
+}
+function xmlUnescape(value: string): string {
+  const entities: Record<string, string> = { '&amp;': '&', '&lt;': '<', '&gt;': '>', '&quot;': '"', '&apos;': "'" }
+  return value.replace(/&(?:amp|lt|gt|quot|apos);/g, entity => entities[entity])
+}
+// launchd has no EnvironmentFile=, so dist/service.js loads the credential file with the
+// same strict parser before starting the gateway. Umask 63 is 0077.
+export function renderLaunchAgent(root: string, node: string, envFile: string, log: string): string {
+  const string = (value: string) => `<string>${xmlEscape(absolutePath(value))}</string>`
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Managed by cc-gateway installer. -->
+<plist version="1.0">
+<dict>
+\t<key>Label</key>
+\t<string>${LAUNCHD_LABEL}</string>
+\t<key>ProgramArguments</key>
+\t<array>
+\t\t${string(node)}
+\t\t${string(join(root, 'dist/service.js'))}
+\t\t${string(envFile)}
+\t\t${string(join(root, 'config.yaml'))}
+\t</array>
+\t<key>WorkingDirectory</key>
+\t${string(root)}
+\t<key>EnvironmentVariables</key>
+\t<dict>
+\t\t<key>NODE_TLS_REJECT_UNAUTHORIZED</key>
+\t\t<string>1</string>
+\t</dict>
+\t<key>RunAtLoad</key>
+\t<true/>
+\t<key>KeepAlive</key>
+\t<dict>
+\t\t<key>SuccessfulExit</key>
+\t\t<false/>
+\t</dict>
+\t<key>ThrottleInterval</key>
+\t<integer>3</integer>
+\t<key>ExitTimeOut</key>
+\t<integer>10</integer>
+\t<key>Umask</key>
+\t<integer>63</integer>
+\t<key>StandardOutPath</key>
+\t${string(log)}
+\t<key>StandardErrorPath</key>
+\t${string(log)}
+</dict>
+</plist>
+`
 }
