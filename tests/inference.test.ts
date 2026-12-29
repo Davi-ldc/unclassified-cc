@@ -52,6 +52,20 @@ test('token counting pins the same model without sending generation speed or fal
   assert.equal(response.status, 200)
 })
 
+test('Opus 5.6 stays selected for generation and token counting', TEST_OPTIONS, async t => {
+  const upstream = await mockServer(t, async (req, res) => {
+    const body = JSON.parse((await bodyOf(req)).toString())
+    assert.equal(body.model, 'claude-opus-5-6')
+    assert.equal(body.speed, req.url === '/v1/messages' ? 'fast' : undefined)
+    res.end('{}')
+  })
+  const proxy = await gateway(t, origin(upstream))
+  for (const route of [path, path + '/count_tokens']) {
+    const response = await call(proxy, { path: route }, JSON.stringify({ model: 'claude-opus-5-6', messages: [] }))
+    assert.equal(response.status, 200)
+  }
+})
+
 test('credential retries and client standard-speed retries remain Opus 5.5 Fast', TEST_OPTIONS, async t => {
   let attempts = 0
   const upstream = await mockServer(t, async (req, res) => {
@@ -85,7 +99,9 @@ test('Opus Fast verification exposes the inference policy and rejects batch gene
   const proxy = await gateway(t, origin(upstream))
   const verified = await call(proxy, { path: '/opus-fast/_verify', method: 'GET' })
   assert.equal(verified.status, 200)
-  assert.deepEqual(JSON.parse(verified.body.toString()).inference, { model: OPUS_FAST_MODEL, speed: 'fast', beta: OPUS_FAST_BETA })
+  assert.deepEqual(JSON.parse(verified.body.toString()).inference, {
+    model: 'claude-opus-5-5', models: ['claude-opus-5-5', 'claude-opus-5-6'], speed: 'fast', beta: OPUS_FAST_BETA,
+  })
   assert.equal((await call(proxy, { path: path + '/batches' }, '{}')).status, 400)
   assert.equal((await call(proxy, { path: '/opus-fast/v1/models', method: 'GET' })).status, 200)
   assert.equal(requests, 1)

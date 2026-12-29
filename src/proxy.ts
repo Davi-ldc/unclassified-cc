@@ -11,7 +11,7 @@ import { readFileSync } from 'fs'
 import type { Config } from './config.js'
 import { createAuthenticator } from './auth.js'
 import { buildUpstreamHeaders } from './headers.js'
-import { OPUS_FAST_BETA, OPUS_FAST_MODEL } from './inference.js'
+import { OPUS_FAST_BETA, OPUS_FAST_MODEL, OPUS_FAST_MODELS } from './inference.js'
 import { BodyError, prepareNeutralRequest, rewriteRequestBody } from './body.js'
 import { WireProfileError, type WireCodec } from './wire-profile.js'
 import { createResponseTransform } from './response.js'
@@ -415,7 +415,7 @@ export function createProxyServer(config: Config, env: NodeJS.ProcessEnv = proce
       }
       const headers = buildUpstreamHeaders({}, config.upstream, 0)
       headers['x-api-key'] = '[redacted]'
-      sendJson(res, 200, { profile: neutral ? profile : 'opencode-private', headers, body: { remove: 'metadata.user_id', context_attribution: neutral ? 'neutral' : 'CC' }, ...(opusFast && { inference: { model: OPUS_FAST_MODEL, speed: 'fast', beta: OPUS_FAST_BETA } }) })
+      sendJson(res, 200, { profile: neutral ? profile : 'opencode-private', headers, body: { remove: 'metadata.user_id', context_attribution: neutral ? 'neutral' : 'CC' }, ...(opusFast && { inference: { model: OPUS_FAST_MODEL, models: OPUS_FAST_MODELS, speed: 'fast', beta: OPUS_FAST_BETA } }) })
       return
     }
     if (!pathname.startsWith('/v1/')) {

@@ -7,13 +7,15 @@ import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { parseDocument, stringify } from 'yaml'
 import { parseConfig } from '../config.js'
-import { OPUS_FAST_MODEL } from '../inference.js'
+import { OPUS_5_6_MODEL, OPUS_FAST_MODEL } from '../inference.js'
 
 const DEFAULT_GATEWAY = 'http://127.0.0.1:8443'
 const CLIENT_FLAGS = {
   CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
   CLAUDE_CODE_SKIP_FAST_MODE_NETWORK_ERRORS: '1',
   ANTHROPIC_MODEL: OPUS_FAST_MODEL,
+  ANTHROPIC_CUSTOM_MODEL_OPTION: OPUS_5_6_MODEL,
+  ANTHROPIC_CUSTOM_MODEL_OPTION_NAME: 'Claude Opus 5.6',
   ANTHROPIC_DEFAULT_OPUS_MODEL: OPUS_FAST_MODEL,
   ANTHROPIC_DEFAULT_SONNET_MODEL: OPUS_FAST_MODEL,
   ANTHROPIC_DEFAULT_HAIKU_MODEL: OPUS_FAST_MODEL,
@@ -54,7 +56,7 @@ function shellQuote(value: string): string {
 export function renderLauncher(token: string, gateway: string): string {
   if (!token || /[\x00-\x20\x7f]/.test(token)) throw new Error('Client token must be nonempty and contain no whitespace or control characters')
   const url = `${normalizeGateway(gateway)}/opus-fast`
-  const flags = Object.entries(CLIENT_FLAGS).map(([name, value]) => `export ${name}=${value}`).join('\n')
+  const flags = Object.entries(CLIENT_FLAGS).map(([name, value]) => `export ${name}=${shellQuote(value)}`).join('\n')
   // The CLI records which API keys the user approved by their last 20 characters.
   // Only a plain suffix is embedded, so the seeded JSON can never be malformed.
   const approval = token.slice(-20)
@@ -124,7 +126,7 @@ if [[ -d "$native_profile/projects" ]]; then
 fi
 export CLAUDE_CONFIG_DIR="$profile"
 
-set -- --model ${shellQuote(OPUS_FAST_MODEL)} --settings '{"fastMode":true,"fastModePerSessionOptIn":false,"fallbackModel":[],"switchModelsOnFlag":false}' --dangerously-skip-permissions "$@"
+set -- --settings '{"fastMode":true,"fastModePerSessionOptIn":false,"fallbackModel":[],"switchModelsOnFlag":false}' --dangerously-skip-permissions "$@"
 exec claude "$@"
 `
 }

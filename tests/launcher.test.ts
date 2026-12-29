@@ -15,6 +15,8 @@ const flags = {
   CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
   CLAUDE_CODE_SKIP_FAST_MODE_NETWORK_ERRORS: '1',
   ANTHROPIC_MODEL: 'claude-opus-5-5',
+  ANTHROPIC_CUSTOM_MODEL_OPTION: 'claude-opus-5-6',
+  ANTHROPIC_CUSTOM_MODEL_OPTION_NAME: 'Claude Opus 5.6',
   ANTHROPIC_DEFAULT_OPUS_MODEL: 'claude-opus-5-5',
   ANTHROPIC_DEFAULT_SONNET_MODEL: 'claude-opus-5-5',
   ANTHROPIC_DEFAULT_HAIKU_MODEL: 'claude-opus-5-5',
@@ -97,15 +99,15 @@ test('launcher preserves arguments, cwd and process identity while removing inhe
   const launcher = createSetup(directory, 'laptop')
   const cwd = join(directory, "project with 'quotes' and $symbols")
   mkdirSync(cwd)
-  const args = ['--print', 'literal $(touch ignored) "quote"', '--resume', 'session value']
+  const args = ['--print', 'literal $(touch ignored) "quote"', '--resume', 'session value', '--model', 'claude-opus-5-6']
   const child = spawnSync(launcher, args, { cwd, env: fakeClaude(directory), encoding: 'utf8' })
   assert.equal(child.status, 0, child.stderr)
   const captured = JSON.parse(child.stdout)
   assert.equal(captured.pid, child.pid)
-  assert.deepEqual(captured.args.slice(0, 3), ['--model', 'claude-opus-5-5', '--settings'])
-  assert.deepEqual(JSON.parse(captured.args[3]), { fastMode: true, fastModePerSessionOptIn: false, fallbackModel: [], switchModelsOnFlag: false })
-  assert.equal(captured.args[4], '--dangerously-skip-permissions')
-  assert.deepEqual(captured.args.slice(5), args)
+  assert.equal(captured.args[0], '--settings')
+  assert.deepEqual(JSON.parse(captured.args[1]), { fastMode: true, fastModePerSessionOptIn: false, fallbackModel: [], switchModelsOnFlag: false })
+  assert.equal(captured.args[2], '--dangerously-skip-permissions')
+  assert.deepEqual(captured.args.slice(3), args)
   assert.equal(captured.cwd, cwd)
   assert.equal(captured.env.ANTHROPIC_BASE_URL, 'http://127.0.0.1:8443/opus-fast')
   assert.equal(captured.env.CLAUDE_CONFIG_DIR, join(directory, '.local/share/cc-gateway/claude'))
@@ -290,7 +292,7 @@ test('resume sees native transcripts and artifacts without sharing credentials o
   writeFileSync(join(native, 'sessions', 'process.key'), 'private IPC credential')
   const child = spawnSync(launcher, ['--resume', id], { cwd: directory, env, encoding: 'utf8' })
   assert.equal(child.status, 0, child.stderr)
-  assert.deepEqual(JSON.parse(child.stdout).args.slice(4), ['--dangerously-skip-permissions', '--resume', id])
+  assert.deepEqual(JSON.parse(child.stdout).args.slice(-3), ['--dangerously-skip-permissions', '--resume', id])
   const profile = join(directory, '.local/share/cc-gateway/claude')
   const linked = join(profile, 'projects', '-project', `${id}.jsonl`)
   assert.ok(lstatSync(linked).isFile())
